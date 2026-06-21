@@ -1,0 +1,19 @@
+# The core (segment / select / compress, lexical scorer) and the offline eval
+# need NOTHING beyond the Python stdlib. Install extras for the heavier paths:
+#
+#   uv pip install -e .            # core (stdlib only)
+#   uv pip install -e ".[plots]"   # PNG plots (matplotlib)
+#   uv pip install -e ".[ml]"      # reranker training + real datasets (CUDA torch via pyproject)
+#   uv pip install -e ".[api]"     # Anthropic/OpenAI answer targets for benchmarks
+#   uv pip install -e ".[dev]"     # pytest + ruff
+#   uv pip install -e ".[all]"     # everything
+
+# Mirrors the [all] extra, for convenience:
+matplotlib>=3.7
+torch>=2.1
+transformers>=4.40
+datasets>=2.18
+anthropic>=0.25
+openai>=1.0
+pytest>=8.0
+ruff>=0.4

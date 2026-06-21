@@ -1,0 +1,44 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "sieve"
+version = "0.2.0"
+description = "Query-conditioned span compression for long-context LLM prompts"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+# The core (segment / select / compress with the lexical scorer) + the offline
+# eval run on the stdlib alone. Heavier backends are opt-in extras.
+dependencies = []
+
+[project.optional-dependencies]
+plots = ["matplotlib>=3.7"]                                          # render PNG plots
+ml = ["torch>=2.1", "transformers>=4.40", "datasets>=2.18"]         # reranker training + real datasets
+api = ["anthropic>=0.25", "openai>=1.0"]                            # LLM answer targets for benchmarks
+dev = ["pytest>=8.0", "ruff>=0.4"]
+all = ["sieve[plots,ml,api,dev]"]
+
+# uv: pull torch from the CUDA index so the [ml] extra gets a GPU build (the
+# default PyPI wheel is CPU-only). Change the cu128 suffix to match your driver,
+# or run `uv pip install -e ".[ml]" --torch-backend=auto`.
+[[tool.uv.index]]
+name = "pytorch-cu128"
+url = "https://download.pytorch.org/whl/cu128"
+explicit = true
+
+[tool.uv.sources]
+torch = { index = "pytorch-cu128" }
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["sieve*", "eval*"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
