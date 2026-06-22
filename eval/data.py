@@ -185,6 +185,42 @@ def hotpot_sentence_pairs(
     return pairs
 
 
+def hotpot_documents(split: str = "train", limit: int = 2000) -> list[dict]:
+    """Mine document-level training data for the context-aware sentence labeler.
+
+    Returns {query, context, support_ranges} where context is built identically to
+    the eval loader (``"\\n".join(" ".join(para) ...)``) and support_ranges are the
+    char spans of the gold supporting sentences within it. Tokens overlapping a
+    support range are the positive labels. Use split='train' (benchmark on
+    validation) to avoid leakage.
+    """
+    from datasets import load_dataset
+
+    ds = load_dataset("hotpotqa/hotpot_qa", "distractor", split=split)
+    out: list[dict] = []
+    for i, row in enumerate(ds):
+        if i >= limit:
+            break
+        titles, paras = row["context"]["title"], row["context"]["sentences"]
+        sup = set(zip(row["supporting_facts"]["title"], row["supporting_facts"]["sent_id"]))
+        parts, ranges, pos = [], [], 0
+        for p_idx, slist in enumerate(paras):
+            if p_idx > 0:
+                parts.append("\n")
+                pos += 1
+            for j, s in enumerate(slist):
+                if j > 0:
+                    parts.append(" ")
+                    pos += 1
+                start = pos
+                parts.append(s)
+                pos += len(s)
+                if (titles[p_idx], j) in sup:
+                    ranges.append((start, pos))
+        out.append({"query": row["question"], "context": "".join(parts), "support_ranges": ranges})
+    return out
+
+
 def _load_hotpotqa(limit: int | None) -> list[Example]:
     from datasets import load_dataset
 

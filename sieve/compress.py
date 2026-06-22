@@ -34,8 +34,11 @@ class CompressConfig:
     budget_tokens: int | None = None        # absolute B; overrides budget_ratio
     use_query: bool = True
     granularity: str = "sentence"           # {"sentence", "clause"}
-    reranker_checkpoint: str | None = None  # learned (query, sentence) span scorer
+    reranker_checkpoint: str | None = None  # per-sentence cross-encoder span scorer
+    context_reranker_checkpoint: str | None = None  # single-pass context-aware labeler
     reranker_device: str = "cuda"
+    relevance_threshold: float | None = None  # if set (reranker mode): keep spans
+                                              # with score > threshold, budget-free
     scorer: ScorerConfig = field(default_factory=ScorerConfig)
     selection: SelectionConfig = field(default_factory=SelectionConfig)
 
@@ -64,7 +67,13 @@ class Compressor:
         qterms = content_terms(query) if query else set()
 
         rerank = None
-        if cfg.reranker_checkpoint and query:
+        if query and cfg.context_reranker_checkpoint:
+            # Single forward pass over (query, full context) — context-aware + fast.
+            from .context_reranker import get_context_reranker
+
+            rr = get_context_reranker(cfg.context_reranker_checkpoint, cfg.reranker_device)
+            rerank = rr.score_spans(query, context, spans)
+        elif query and cfg.reranker_checkpoint:
             from .reranker import get_reranker
 
             rr = get_reranker(cfg.reranker_checkpoint, cfg.reranker_device)
@@ -84,9 +93,17 @@ class Compressor:
             span_scored.append(ScoredToken(sp, keep_prob=value))
             costs.append(max(1, ntok))
 
-        mask = select_budgeted(
-            span_scored, B, LexicalRedundancy(window=0), cfg.selection, costs=costs
-        )
+        if cfg.relevance_threshold is not None and rerank is not None:
+            # Budget-free: keep every span the reranker scores above the threshold
+            # (the kept-ratio floats per example, hitting each doc's own sweet spot).
+            # Guarantee at least the single most-relevant span.
+            mask = [r > cfg.relevance_threshold for r in rerank]
+            if not any(mask):
+                mask[max(range(len(rerank)), key=lambda i: rerank[i])] = True
+        else:
+            mask = select_budgeted(
+                span_scored, B, LexicalRedundancy(window=0), cfg.selection, costs=costs
+            )
         kept_tokens = sum(c for c, m in zip(costs, mask) if m)
         text = detokenize(context, [s.token for s in span_scored], mask)
         return CompressionResult(

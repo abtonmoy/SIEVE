@@ -14,34 +14,54 @@ multi-hop, ~1k-token contexts with 8 distractor paragraphs).
 
 | | short context (SQuAD) | long, multi-hop (HotpotQA) |
 |---|---|---|
-| best method | `truncation` | **`sieve_rerank`** |
+| best method | `truncation` | **`sieve_context`** (F1 0.50 @ 13% tokens) |
 | token-level deletion | loses | loses (and can't compress) |
 | query-conditioning | marginal | **~2× lift** |
 | compression vs. full context | below ceiling | **above ceiling** (denoising) |
+| vs. Bear-2 (The Token Company) | — | query-agnostic: Bear-2 wins; query-aware: SIEVE wins |
 
-## Headline: HotpotQA, mean F1 (kept-ratio in parens)
+## Headline: HotpotQA, mean F1 (best operating point; kept-ratio in parens)
 
-![Quality vs. tokens kept](../results/plot_pareto.png)
+![Quality vs. tokens kept](img/pareto.png)
 
-| method | B=0.1 | B=0.2 | B=0.35 | B=0.5 |
-|---|---|---|---|---|
-| full (all tokens) | 0.31 | 0.31 | 0.31 | 0.31 |
-| **sieve_rerank** (trained span scorer) | 0.29(.09) | **0.37**(.19) | **0.37**(.33) | 0.29(.47) |
-| sieve_sentence (lexical span scorer) | 0.16(.09) | 0.18(.19) | 0.26(.33) | 0.28(.48) |
-| summarization (query-overlap) | 0.19(.10) | 0.19(.20) | 0.23(.35) | 0.24(.50) |
-| per_token_threshold (token deletion) | 0.11(.47) | 0.12(.47) | 0.14(.51) | 0.18(.57) |
-| truncation | 0.07(.10) | 0.10(.20) | 0.13(.35) | 0.16(.50) |
+| method | best F1 | at ratio | |
+|---|---|---|---|
+| **sieve_context** (context-aware, single-pass) | **0.50** | 0.13 | the winner |
+| sieve_rerank (per-sentence cross-encoder) | 0.37 | 0.19–0.33 | |
+| sieve_adaptive (cross-encoder, threshold) | ~0.34 | flat 0.09–0.42 | robust, no knob |
+| full (all tokens) | 0.31 | 1.0 | the ceiling it beats |
+| **bear2** (The Token Company) | 0.25 | 0.68 | query-agnostic |
+| summarization (query-overlap) | 0.24 | 0.50 | |
+| truncation | 0.16 | 0.50 | |
 
-`sieve_rerank` at ~20–33% of tokens **scores higher than the full context** (0.37
-vs 0.31): dropping distractor paragraphs *denoises* the prompt so Claude answers
-the multi-hop question more accurately. It beats lexical span-SIEVE and the
-summarizer by ~2× and truncation by ~4×. Note `per_token_threshold` is stuck at
-ratio ~0.5 — on long Wikipedia text, half the tokens look individually important,
-so token-level deletion can't even hit aggressive budgets.
+The best compressor keeps **~13% of tokens and scores F1 0.50 — vs 0.31 for the
+full context** (+61%), 0.37 for the per-sentence cross-encoder (+35%), and 0.21–0.25
+for Bear-2 (~2×). Aggressively dropping everything but the supporting sentences
+*denoises* the prompt; the better the sentence selector, the larger the gain.
+(`per_token_threshold` is stuck at ratio ~0.5 — on long Wikipedia text half the
+tokens look individually important, so token-level deletion can't even compress
+aggressively.)
+
+### Context-aware single-pass scorer — the decisive upgrade
+
+The deep-research review's top recommendation (EXIT/Provence): score sentences
+**conditioned on the whole document in one forward pass**, not independently. We
+trained a **ModernBERT-base token-labeler** (8k context, ~150M params) on HotpotQA
+gold supporting facts, aggregating per-token keep-probs to sentences
+(`sieve/context_reranker.py`); trained on a RunPod L4 (~40 min, grad checkpointing).
+
+- **Accuracy:** F1 0.50 vs the per-sentence cross-encoder's 0.37 (+35%).
+- **Generalization (answer-sentence recall@1 on datasets it never trained on):**
+  SQuAD **0.846** (vs cross-encoder 0.73, lexical 0.67) and CoQA **0.735** (vs
+  lexical 0.62) — transfers across two different distributions, not HotpotQA-specific.
+- **Latency tradeoff (honest):** one pass of ModernBERT-base is ~94 ms p50, *slower*
+  than the tiny ELECTRA cross-encoder's 57 ms — the 10× larger model offsets the
+  single-pass saving. We bought accuracy, not speed; a distilled/smaller long-context
+  encoder would recover the latency.
 
 ## Query-conditioning is the decisive lever (HotpotQA)
 
-![Query-conditioned vs. agnostic](../results/plot_query.png)
+![Query-conditioned vs. agnostic](img/query.png)
 
 | | B=0.1 | B=0.2 | B=0.35 | B=0.5 |
 |---|---|---|---|---|
@@ -51,6 +71,56 @@ so token-level deletion can't even hit aggressive budgets.
 Blind to the question, sentence selection is no better than truncation; with it,
 ~2× at every budget. This is exactly where query-conditioning should matter —
 long context where the relevant facts are buried among distractors.
+
+## Head-to-head vs. Bear-2 (The Token Company)
+
+Bear-2 (`bear-2`) via the live API (`POST /v1/compress`). It is **query-agnostic**
+and **aggressiveness-driven** (no token budget), so we swept aggressiveness
+∈ {0.2,0.4,0.6,0.8,0.9}, recorded the *actual* kept-ratio, and scored through the
+same Claude harness. The pareto plot above includes it (`bear2`, the blue line).
+
+Mean F1 at matched compression (≈35% of tokens kept):
+
+| method | F1 @ ratio≈0.35 | uses the query? |
+|---|---|---|
+| sieve_rerank (ours, trained) | **0.37** | yes |
+| sieve_sentence (ours, lexical) | 0.26 | yes |
+| summarization | 0.23 | yes |
+| **bear2** | **0.21** | no |
+| per_token_threshold | ~0.14 | token-level |
+| truncation | 0.13 | no |
+| sieve_sentence_noq (ours) | 0.11 | no |
+
+Two opposite, both-true conclusions:
+
+- **Query-agnostic (Bear-2's mode — the fair comparison): Bear-2 wins.** Among
+  methods that don't see the question, Bear-2 (0.21) beats our query-blind SIEVE
+  (0.11), truncation (0.13), and token-level deletion (~0.14) at the same ratio.
+  It's a strong, fast, general-purpose compressor; on its own turf it is better
+  than our query-agnostic compression.
+- **Query-aware (RAG/agent setting): SIEVE wins.** `sieve_rerank` (0.37) beats
+  Bear-2 (0.21) by ~75% at the same ratio, and even a trivial query-overlap
+  summarizer (0.23) edges it. Bear-2's best score (0.25 at ratio 0.68) stays
+  *below* the full context, because — being query-blind — it keeps distractor
+  paragraphs; `sieve_rerank` exceeds full context by denoising.
+
+One-liner: **Bear-2 wins when nobody sees the query; SIEVE wins when the query is
+available — query-conditioning is the lever, and Bear-2 doesn't pull it.**
+
+## Latency
+
+End-to-end **compression** latency (excludes the LLM answer call), HotpotQA
+contexts (~1.2k tokens), SIEVE on an RTX 4060:
+
+| method | mean | p50 | p95 |
+|---|---|---|---|
+| sieve_rerank (cross-encoder over every sentence) | 57 ms | 48 ms | 119 ms |
+| sieve_sentence (lexical, no model) | 21 ms | 17 ms | 49 ms |
+| Bear-2 (API, reported) | ~6 ms @10k tok; bar <120 ms @200k | — | — |
+
+SIEVE's reranker is real-time but **heavier than Bear-2's token classifier and
+needs a GPU**; Bear-2 is a hosted API with a lighter model. This is a real
+tradeoff in Bear-2's favour on cost/latency/deployability.
 
 ## How we got here (four benchmarks)
 
@@ -94,6 +164,11 @@ above — compression that beats the full context. → **The right training pays
 uv pip install -e ".[api,ml,plots]"        # ANTHROPIC_API_KEY in .env
 python -m sieve.reranker --limit 5000 --epochs 2 --device cuda
 bash scripts/benchmark.sh hotpotqa 100 8
+
+# Bear-2 head-to-head (needs TTC_API_KEY in .env):
+python scripts/bench_bear2.py --task hotpotqa --limit 100 \
+    --aggressiveness 0.2 0.4 0.6 0.8 0.9 --out results/bear2_hotpot.csv
+# then merge bear2_hotpot.csv with the SIEVE CSV and re-plot
 ```
 
 Raw CSVs are under `results/` (`bench_hotpot_rerank.csv`, `bench_hotpot_final.csv`,
@@ -102,8 +177,12 @@ two plots above.
 
 ## Honest boundaries
 
-- The reranker is **supervised on HotpotQA gold labels** — effectively a learned
-  sentence retriever for that distribution. Cross-domain generalization is untested.
-- Findings are on Claude Haiku at `--limit 100`; absolute F1 is verbosity-deflated.
+- The scorers are **supervised on HotpotQA gold labels** — effectively a learned
+  query→sentence retriever. Cross-domain generalization is **tested** (held-out SQuAD
+  recall@1 0.85, CoQA 0.74), but still within QA; non-QA domains are untested.
+- Findings are on Claude Haiku at `--limit 100`, single seed; absolute F1 is
+  verbosity-deflated — the **relative** method ranking is the apples-to-apples signal.
+- Latency: the context-aware ModernBERT scorer is ~94 ms/doc — accurate but heavier
+  than Bear-2's hosted classifier; distillation would recover it.
 - The "compression beats full" (denoising) effect is specific to long,
   distractor-heavy inputs; on clean short context, full context is the ceiling.

@@ -11,12 +11,14 @@ context, query, budget
 1. segment ──► sentences (or clauses), tiling the string with char offsets
         │
         ▼
-2. score each span:
-     reranker(query, span)          if a reranker checkpoint is given
-     query-hit density + importance otherwise (lexical)
+2. score each span (best available):
+     context_reranker(query, FULL doc)  one pass, context-aware   [best]
+     reranker(query, span)              per-sentence cross-encoder
+     query-hit density + importance     lexical, zero-dependency
         │
         ▼
-3. budgeted set-selection (lazy greedy) under Σ tokens ≤ budget, MMR dedup
+3. select:  threshold (keep score > τ, budget-free)   [best]
+     or     budgeted set-selection (lazy greedy ≤ budget), MMR dedup
         │
         ▼
 4. reconstruct: kept spans, original order, verbatim (seams normalized)
@@ -35,13 +37,22 @@ scoring), `[start, end)` is the slice it owns (for reconstruction).
 
 ## 2. Span scoring
 
-Two interchangeable scorers produce a per-span value:
+Three interchangeable scorers produce a per-span value; pick by latency/accuracy
+and what's installed. Precedence in `compress.py`: context-reranker → cross-encoder
+→ lexical.
 
-**Reranker (`sieve/reranker.py`, the winning configuration).** A cross-encoder
-(`AutoModelForSequenceClassification`, ELECTRA-small) takes `(query, sentence)` and
-returns a relevance probability. It is trained supervised on HotpotQA gold
-supporting-fact labels (§ Training). Span value = `reranker_score + 0.1 ·
-importance` (the lexical term is a light tiebreak).
+**Context-aware reranker (`sieve/context_reranker.py`, the best).** A long-context
+token-classifier (ModernBERT-base, 8k ctx) reads `(query, FULL document)` in **one
+forward pass** and predicts a keep-probability per token; a span's score is the mean
+keep-prob over its tokens. Conditioning each sentence on the *whole* document beats
+scoring sentences independently (EXIT/Provence; our F1 0.50 vs 0.37). Trained
+supervised on HotpotQA gold supporting facts at the document level (§ Training).
+Cost: one ~150M-param pass per document (~94 ms/doc on a 4060).
+
+**Cross-encoder reranker (`sieve/reranker.py`, lighter).** ELECTRA-small over
+`(query, sentence)` pairs, returning a relevance probability per sentence (N passes
+per document). Faster per pass but blind to the rest of the document. Span value =
+`reranker_score + 0.1 · importance` (lexical tiebreak).
 
 **Lexical (`sieve/scorer.py`, zero-dependency fallback).** Each span's value is
 **query-hit density** (count of query content-terms it contains) plus a top-k mean
@@ -55,9 +66,17 @@ tokens over a 20-token sentence drowns the signal. Density (and top-k) keep it
 sharp. This single change moved the lexical method from "loses to summarization" to
 "competitive" (see RESULTS.md §4).
 
-## 3. Budgeted selection (`sieve/select.py`)
+## 3. Selection (`sieve/select.py`, `sieve/compress.py`)
 
-`select_budgeted` maximizes, over the chosen set `S`:
+Two modes:
+
+**Adaptive threshold (best, budget-free).** Set `relevance_threshold = τ`: keep
+every span whose reranker score exceeds τ (guaranteeing at least the top-1). The
+kept-ratio floats per document — each prompt keeps roughly its own supporting set,
+hitting its own denoising sweet spot. Robust across a wide compression range with
+no budget to tune (EXIT/Provence use the same idea; τ generalizes across domains).
+
+**Budgeted set-selection.** `select_budgeted` maximizes, over the chosen set `S`:
 
 ```
 Σ_{i∈S} value_i  −  λ · max_{i,j∈S} redundancy_ij      s.t.  Σ_{i∈S} cost_i ≤ B
@@ -80,20 +99,35 @@ otherwise glue together. Every kept character is verbatim; numbers, quotes, and
 JSON inside a kept sentence are untouched. This is the same convention LLMLingua
 uses.
 
-## Training the reranker (`sieve/reranker.py`)
+## Training
 
+Both scorers train on HotpotQA gold supporting facts (**train** split only;
+benchmarked on **validation** → no leakage). Each loads once via a cached
+`get_*` accessor.
+
+**Context-aware labeler (`sieve/context_reranker.py`, the best).**
+```bash
+python -m sieve.context_reranker --limit 5000 --epochs 2 --batch-size 16 --device cuda
+# >=24 GB GPU; on 8 GB use --batch-size 4 --max-length 1536 (grad checkpointing is on)
+```
+- **Data** (`eval/data.py::hotpot_documents`): per example, the full context plus
+  the char ranges of the gold supporting sentences. Tokens inside a supporting
+  sentence are positive; document-level per-token BCE.
+- **Model**: ModernBERT-base (8k context) as a 1-logit token classifier, gradient
+  checkpointing on (so it fits modest VRAM). `scripts/train_context_pod.sh` does
+  install + train + a free generalization check in one shot.
+- **Cost**: 5000 docs, 2 epochs, ~40 min on an L4 (loss ≈ 0.69 → 0.05).
+- **Result**: F1 0.50 at ~13% tokens; held-out recall@1 0.85 (SQuAD) / 0.74 (CoQA).
+
+**Cross-encoder (`sieve/reranker.py`, lighter alternative).**
 ```bash
 python -m sieve.reranker --limit 5000 --neg-ratio 3 --epochs 2 --device cuda
 ```
-
-- **Data** (`eval/data.py::hotpot_sentence_pairs`): mine `(query, sentence, label)`
-  triples from the HotpotQA **train** split — `label = 1` if the sentence is a gold
-  supporting fact, else 0. Negatives subsampled to `neg_ratio` per positive.
-  Trained on `train`, benchmarked on `validation` → **no leakage**.
-- **Model**: ELECTRA-small as a 1-logit sequence classifier; per-pair BCE.
-- **Cost**: ~48k pairs, 2 epochs, ~3 min on an RTX 4060. Loss ≈ 0.40 → 0.31.
-- **Result**: scores a relevant sentence ≈ 0.85, distractors ≈ 0.05. Loaded once
-  via a cached `get_reranker(checkpoint, device)`.
+- **Data** (`eval/data.py::hotpot_sentence_pairs`): `(query, sentence, label)`
+  triples, negatives subsampled to `neg_ratio` per positive.
+- **Model**: ELECTRA-small 1-logit sequence classifier; per-pair BCE.
+- **Cost**: ~48k pairs, 2 epochs, ~3 min on an RTX 4060 (loss ≈ 0.40 → 0.31).
+- **Result**: relevant sentence ≈ 0.85, distractors ≈ 0.05; F1 0.37.
 
 ## Verbatim & budget guarantees (tested)
 
@@ -107,11 +141,18 @@ output is a verbatim subset within budget and keeps the query-relevant sentence.
 ```python
 from sieve.compress import Compressor, CompressConfig
 
+# Best: context-aware scorer + adaptive threshold (budget-free).
 comp = Compressor(CompressConfig(
     granularity="sentence",
-    reranker_checkpoint="checkpoints/reranker",  # omit for the lexical scorer
+    context_reranker_checkpoint="checkpoints/context_reranker",
     reranker_device="cuda",
+    relevance_threshold=0.1,          # keep sentences scoring above τ
 ))
-result = comp.compress(context, query, budget=300)   # budget in tokens
+result = comp.compress(context, query)        # no budget needed in threshold mode
 # result.text, result.tokens_kept, result.tokens_total, result.kept_mask
+
+# Alternatives:
+#   reranker_checkpoint="checkpoints/reranker"  -> lighter per-sentence cross-encoder
+#   omit both checkpoints                       -> zero-dependency lexical scorer
+#   budget=300 (no threshold)                   -> fixed token budget instead of τ
 ```
